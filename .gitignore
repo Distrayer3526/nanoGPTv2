@@ -1,0 +1,15 @@
+.git/
+.DS_Store
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+runs/*/checkpoint.pt
+runs/*/compile_error.log
+outputs/*.png
+submission/checkpoint.pt
