@@ -498,8 +498,13 @@ def _run_training_loop(
     # Throughput stall detection: rolling window of last 2 measurements
     tps_window: list[float] = []
 
-    # Track current mid-run checkpoint for deletion when saving next one
+    # Track current mid-run checkpoint for deletion when saving next one.
+    # Restore from run_state on resume so the retention policy continues correctly.
     prev_mid_run_ckpt: Optional[Path] = None
+    if run_state.last_checkpoint:
+        _last_ckpt = Path(run_state.last_checkpoint)
+        if _last_ckpt.exists() and "final" not in _last_ckpt.name:
+            prev_mid_run_ckpt = _last_ckpt
 
     _step10_done: bool = False
     _early_tps: list[float] = []  # collect tok/s for steps 0-9
@@ -1053,15 +1058,7 @@ def train(
         # wall-clock termination will stop the run; use a large sentinel
         total_steps = 10**9
 
-    # Warmup: if token_budget drives total_steps, use 10% of it (clamped);
-    # otherwise (wall-clock sentinel 10**9), use the configured warmup_iters directly.
-    if "token_budget" in config:
-        actual_warmup = min(
-            max(config["warmup_iters"], int(0.1 * total_steps)),
-            total_steps,
-        )
-    else:
-        actual_warmup = config["warmup_iters"]
+    actual_warmup = config.get("warmup_iters", 100)
 
     # ------------------------------------------------------------------
     # VRAM pre-flight heuristic:
