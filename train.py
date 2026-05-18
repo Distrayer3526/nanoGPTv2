@@ -991,11 +991,15 @@ def train(
         # wall-clock termination will stop the run; use a large sentinel
         total_steps = 10**9
 
-    # Warmup: max of config warmup_iters and 10% of total_steps, clamped to total_steps
-    actual_warmup = min(
-        max(config["warmup_iters"], int(0.1 * total_steps)),
-        total_steps,
-    )
+    # Warmup: if token_budget drives total_steps, use 10% of it (clamped);
+    # otherwise (wall-clock sentinel 10**9), use the configured warmup_iters directly.
+    if "token_budget" in config:
+        actual_warmup = min(
+            max(config["warmup_iters"], int(0.1 * total_steps)),
+            total_steps,
+        )
+    else:
+        actual_warmup = config["warmup_iters"]
 
     # ------------------------------------------------------------------
     # VRAM pre-flight heuristic:
@@ -1049,7 +1053,13 @@ def train(
                 total_steps = config["token_budget"] // tokens_per_step
             else:
                 total_steps = 10**9
-            actual_warmup = min(max(config["warmup_iters"], int(0.1 * total_steps)), total_steps)
+            if "token_budget" in config:
+                actual_warmup = min(
+                    max(config["warmup_iters"], int(0.1 * total_steps)),
+                    total_steps,
+                )
+            else:
+                actual_warmup = config["warmup_iters"]
 
     print(
         f"Training {run_name}: {total_steps} steps, "
