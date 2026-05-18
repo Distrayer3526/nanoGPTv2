@@ -232,6 +232,7 @@ class CausalSelfAttention(nn.Module):
 
         # Output projection
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=True)
+        self.c_proj._is_residual_proj = True  # scaled init
 
         # Optional QK-Norm (RMSNorm on Q and K, no learnable scale)
         if self.use_qk_norm:
@@ -362,6 +363,7 @@ class MLP(nn.Module):
             hidden_dim = 4 * n_embd
             self.c_fc = nn.Linear(n_embd, hidden_dim, bias=True)
             self.c_proj_mlp = nn.Linear(hidden_dim, n_embd, bias=True)
+            self.c_proj_mlp._is_residual_proj = True  # scaled init
 
         elif self.mlp_type == "swiglu":
             # SwiGLU: nearest multiple of 8 above 8/3 * n_embd
@@ -371,6 +373,7 @@ class MLP(nn.Module):
             self.gate = nn.Linear(n_embd, hidden_dim, bias=True)
             self.up = nn.Linear(n_embd, hidden_dim, bias=True)
             self.down = nn.Linear(hidden_dim, n_embd, bias=True)
+            self.down._is_residual_proj = True  # scaled init
 
         else:
             raise ValueError(
@@ -584,6 +587,32 @@ class GPT(nn.Module):
         # storing them, cutting peak activation memory ~50% at ~1.33× FLOPs cost.
         # Required for the GQA run (n_layer=16) which exhausts 6 GB VRAM otherwise.
         self.gradient_checkpointing: bool = bool(config.get("gradient_checkpointing", False))
+
+        # Apply weight initialisation to all sub-modules.
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module: torch.nn.Module) -> None:
+        """Apply GPT-style weight initialisation to a single module.
+
+        Called via ``self.apply(self._init_weights)`` at the end of ``__init__``.
+        Linear and Embedding weights are drawn from N(0, 0.02); residual
+        projection weights (c_proj in attention and MLP) are additionally scaled
+        by 1/sqrt(2 * n_layer) to keep residual-stream variance stable at depth.
+
+        Args:
+            module: The sub-module to initialise.
+        """
+        if isinstance(module, torch.nn.Linear):
+            std = 0.02
+            # Residual projections are scaled down to prevent variance explosion
+            # with depth (same rule as in the original GPT-2 paper).
+            if hasattr(module, "_is_residual_proj"):
+                std *= (2 * self.config["n_layer"]) ** -0.5
+            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, torch.nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(self, idx: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Forward pass through the full GPT model.
