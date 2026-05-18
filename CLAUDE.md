@@ -46,14 +46,11 @@ If estimated over 1 hour:
 ## Commands
 
 ```
-smoke test:     python run_exploration.py --model shakespeare
-exploration:    python run_exploration.py
-ablations:      python run_ablations.py
+smoke test:     python smoke_test.py
+local test:     python train.py --config configs/local_test.py --model local_test
+kill test:      python train.py --config configs/local_test.py --model local_test --kill-at-step 12
+lint:           ruff check .
 single run:     python train.py --config configs/<file>.py --model <name>
-resume test:    python train.py --config configs/exploration_runs.py --model stage1_baseline --kill-at-step 50
-evaluate:       python evaluate.py --model_dir runs/<name>/   # subprocess only
-plot:           python plot.py --runs <names>
-lint:           flake8 .
 ```
 
 ## Folder Structure
@@ -61,7 +58,7 @@ lint:           flake8 .
 ```
 configs/          # RunConfig definitions only — all hyperparameters live here
 runs/             # one subdirectory per run: config.json, checkpoint.pt, train_log.csv, run_state.json
-outputs/          # PNG plots (loss curves, PPL curves, comparison chart)
+runs/_archive/    # prior stage1/stage2 ablation runs (read-only reference)
 submission/       # HuggingFace-ready: checkpoint.pt, model.py, config.json, milestone_report.tex, figures/
 wiki/             # project knowledge base
 ```
@@ -75,10 +72,14 @@ wiki/             # project knowledge base
 - `pathlib.Path` everywhere — no hardcoded absolute paths
 - CSV logger for all training progress; bare `print()` only for startup messages and notifications
 - `padded_vocab_size = 50304` used internally; logits sliced to `50257` in `load_model()` only
+- CSV columns (8 total): step, tokens_seen, train_loss, step_time_ms, val_loss, val_ppl, tokens_per_sec, timestamp
 - Checkpoint retention: latest mid-run + final only; earlier mid-run checkpoints deleted on new save
-- `torch.compile`: attempt with graceful fallback; log exception to `runs/<name>/compile_error.log`; single warning line; no notification
-- OOM fallback: `batch_size 32→16`, `grad_accum 4→8`; logged to run state
-- Plateau detection: val_ppl must improve by > 0.01 vs best seen; evaluated every 250 steps; triggers after 700 consecutive non-improving steps — Stage 2 and ablation runs only
+- `torch.compile`: attempt with eager pre-flight probe; graceful fallback; log exception to `runs/<name>/compile_error.log`; single warning line; no notification
+- OOM fallback: VRAM pre-flight heuristic first; in-loop tiers: `batch_size 32→16→8→4`, `grad_accum 4→8→16→32`; logged to run state
+- Plateau detection: val_ppl must improve by > 0.01 vs best seen; evaluated every `eval_interval` steps (default 250); triggers after 700 consecutive non-improving steps — Stage 2 and ablation runs only
+- `eval_interval` from config (default 250); local_test uses 150
+- `muon_lr` and `adamw_lr` independently scheduled via cosine from their respective initial values (shared lr_ratio signal)
+- `max_minutes` triggers wall-clock termination; `token_budget` not used in local_test
 - Stage 2 combination order: descending PPL improvement magnitude from Stage 1
 - Muon: sourced from KellerJordan/modded-nanogpt, rewritten with type hints + docstrings; invariants: (1) only `ndim==2` params, (2) embeddings/lm_head/biases/LayerNorm in AdamW group, (3) no parameter in both groups
 - RoPE base frequency = 10,000
@@ -98,6 +99,10 @@ wiki/             # project knowledge base
 - Never apply Muon to parameters where `param.ndim != 2`
 - Never let any parameter appear in both Muon and AdamW groups
 - Never run Stage 2 or ablation runs without Shakespeare debug passing first
+
+## Never (additions)
+
+- Never modify model.py without explicit approval from the user
 
 ## Wiki Rules
 
