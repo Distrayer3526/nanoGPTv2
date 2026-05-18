@@ -1,0 +1,178 @@
+---
+title: model
+type: module
+source_files: model.py
+last_updated: 2026-05-17
+---
+
+# model.py
+
+nanoGPTv2 model definition. Implements a GPT language model with configurable architecture choices: learned vs RoPE positional embeddings, GELU/ReLU²/SwiGLU MLP activations, standard multi-head or grouped-query attention, optional QK-Norm, and optional weight tying between the token embedding and the output projection.
+
+## Key Design: Vocab Size Padding
+
+`padded_vocab_size = 50304` is used internally throughout (GPU-friendly alignment: divisible by 64). Logits are sliced to `vocab_size = 50257` only at the eval-wrapper boundary — never inside the model itself.
+
+| Entry point       | Returns                           | Logit size |
+|-------------------|-----------------------------------|------------|
+| `GPT.forward()`   | `(logits, None)` tuple            | 50304      |
+| `GPT.from_config()` → `_EvalWrapper` | `(logits, None)` tuple | 50257 |
+| `load_model()` → `_ContestWrapper` | `logits` tensor only | 50257 |
+
+## `RMSNorm`
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None: ...
+    def forward(self, x: torch.Tensor) -> torch.Tensor: ...
+```
+
+RMS normalization **without** learnable scale. Used exclusively for QK-Norm — normalizes Q and K to unit RMS before computing attention scores. Formula: `x / sqrt(mean(x²) + eps)`. No parameters.
+
+## `RotaryEmbedding`
+
+```python
+class RotaryEmbedding(nn.Module):
+    def __init__(
+        self,
+        head_dim: int,
+        max_seq_len: int = 2048,
+        base: int = 10_000,
+    ) -> None: ...
+    def forward(self, x: torch.Tensor, positions: Optional[torch.Tensor] = None) -> torch.Tensor: ...
+```
+
+Rotary positional embedding (RoPE) with base frequency 10,000. Precomputes cos/sin tables of shape `(1, 1, max_seq_len, head_dim)` at construction and registers them as non-parameter buffers (travel with `.to(device)` automatically). Applied to Q and K tensors of shape `(B, n_head, T, head_dim)`. `max_seq_len` is set to `config["seq_len"] * 2` in `CausalSelfAttention` for generation headroom.
+
+## `CausalSelfAttention`
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, config: dict) -> None: ...
+    def forward(self, x: torch.Tensor) -> torch.Tensor: ...
+```
+
+Multi-head causal self-attention. Config keys used: `n_embd`, `n_head`, `n_kv_head`, `use_qk_norm`, `pos_emb_type`, `seq_len`, `dropout`.
+
+**Standard MHA** (`n_kv_head == n_head`): single `c_attn: Linear(n_embd, 3*n_embd)`.
+
+**GQA** (`n_kv_head < n_head`): `c_attn: Linear(n_embd, n_head*head_dim + 2*n_kv_head*head_dim)`. KV heads are expanded to match query head count via `repeat_interleave`. GQA run uses `n_layer=16, n_kv_head=4`.
+
+Operation order:
+1. Project input to Q, K, V and reshape to head form `(B, n_head, T, head_dim)`
+2. **QK-Norm** (if `use_qk_norm`): apply `RMSNorm` to Q and K — before RoPE
+3. **RoPE** (if `pos_emb_type == "rope"`): apply rotary embeddings to Q and K
+4. `F.scaled_dot_product_attention` with `is_causal=True` (uses FlashAttention when available)
+5. Merge heads and apply output projection `c_proj`
+
+## `MLP`
+
+```python
+class MLP(nn.Module):
+    def __init__(self, config: dict) -> None: ...
+    def forward(self, x: torch.Tensor) -> torch.Tensor: ...
+```
+
+Feed-forward MLP with configurable `mlp_type`:
+
+| `mlp_type` | Activation          | Hidden dim                                      | Parameters                       |
+|------------|---------------------|-------------------------------------------------|----------------------------------|
+| `"gelu"`   | `F.gelu`            | `4 * n_embd` = 2048                            | `c_fc`, `c_proj_mlp`             |
+| `"relu2"`  | `F.relu(x).pow(2)` | `4 * n_embd` = 2048                            | `c_fc`, `c_proj_mlp`             |
+| `"swiglu"` | `F.silu(gate) * up` | 1368 (nearest multiple of 8 ≥ 8/3 × 512 = 1365.33) | `gate`, `up`, `down`         |
+
+SwiGLU uses two parallel input projections: `down(silu(gate(x)) * up(x))`.
+
+## `Block`
+
+```python
+class Block(nn.Module):
+    def __init__(self, config: dict) -> None: ...
+    def forward(self, x: torch.Tensor) -> torch.Tensor: ...
+```
+
+Pre-norm transformer block. Layout: `LayerNorm → Attention → residual, LayerNorm → MLP → residual`. Uses `ln_1` and `ln_2` (standard `nn.LayerNorm`).
+
+## `GPT`
+
+```python
+class GPT(nn.Module):
+    def __init__(self, config: dict) -> None: ...
+    def forward(self, idx: torch.Tensor) -> tuple[torch.Tensor, None]: ...
+
+    @classmethod
+    def from_config(cls, run_name: str) -> _EvalWrapper: ...
+```
+
+Full GPT language model. Config keys required: `n_layer`, `n_embd`, `n_head`, `n_kv_head`, `mlp_type`, `pos_emb_type`, `use_qk_norm`, `seq_len`, `vocab_size`, `padded_vocab_size`, `dropout`. Optional: `gradient_checkpointing` (default `False`), `tie_embeddings` (default `False`).
+
+- `wpe` (positional embedding) is only registered when `pos_emb_type == "learned"`.
+- `forward()` always returns `(logits, None)` where logits has shape `(B, T, 50304)`. The `None` is a placeholder — train.py computes cross-entropy externally.
+- `forward()` supports **gradient checkpointing**: when `config["gradient_checkpointing"]` is `True` and the model is in training mode, each `Block` call is wrapped with `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`. Activations are recomputed during backward, cutting peak VRAM ~50% at ~1.33× FLOPs cost. Only enabled for stage1_gqa (n_layer=16 exhausts 6 GB VRAM otherwise).
+- `from_config(run_name)` searches `EXPLORATION_RUNS` then `ABLATION_RUNS`, instantiates a GPT in eval mode, and wraps it in `_EvalWrapper` (logits sliced to 50257, tuple return).
+
+## Weight Tying (`tie_embeddings`)
+
+When `config["tie_embeddings"] == True`, `lm_head.weight` is set equal to `transformer.wte.weight` after model construction — they share the same parameter tensor. The `lm_head` bias remains independent (none by default).
+
+**Effect on parameter count**: tying removes the separate `lm_head` weight matrix (`padded_vocab_size × n_embd` = 50304 × 512 ≈ 25.8 M parameters), reducing the model from ~135 M to ~96 M parameters at the default config.
+
+**Constraints**:
+- Must be applied after `__init__` completes, before any optimizer group is formed — the tied weight must appear in exactly one optimizer group.
+- Muon eligibility check (`param.ndim == 2`) still holds; the shared weight is counted once.
+- `load_model()` re-applies the tie after loading `model_state_dict` so contest evaluation is correct.
+
+## `_EvalWrapper`
+
+```python
+class _EvalWrapper(nn.Module):
+    def forward(self, idx: torch.Tensor) -> tuple[torch.Tensor, None]: ...
+```
+
+Returned by `GPT.from_config()`. Delegates `parameters()` and `named_parameters()` to the underlying GPT. `forward()` returns `(logits[:, :, :50257], None)`.
+
+## `_ContestWrapper`
+
+```python
+class _ContestWrapper(nn.Module):
+    def forward(self, idx: torch.Tensor) -> torch.Tensor: ...
+```
+
+Returned by `load_model()`. `forward()` returns `logits[:, :, :50257]` as a plain tensor (no tuple) — matches the interface expected by contest `evaluate.py`.
+
+## `load_model()`
+
+```python
+def load_model(checkpoint_path: str, device: str) -> nn.Module:
+```
+
+Contest entry point. Loads `checkpoint.pt`, reconstructs a `GPT` from the embedded config, loads the `model_state_dict`, places the model on `device` in eval mode, and returns a `_ContestWrapper`.
+
+Checkpoint format:
+
+```python
+{
+    "model_state_dict": ...,
+    "config": <RunConfig dict>,
+    "step": int,
+    "tokens_seen": int,
+    "val_ppl": float,
+    "optimizer_state": ...,
+}
+```
+
+## Usage
+
+```python
+# Training
+model = GPT(config).to(torch.bfloat16).to(device)
+logits, _ = model(x)   # (B, T, 50304) — slice to 50257 for CE loss
+
+# Internal evaluation
+wrapper = GPT.from_config("stage1_baseline")
+logits, _ = wrapper(idx)   # (B, T, 50257)
+
+# Contest evaluation
+model = load_model("runs/stage1_baseline/checkpoint.pt", "cuda")
+logits = model(input_ids)  # (B, T, 50257) — plain tensor
+```

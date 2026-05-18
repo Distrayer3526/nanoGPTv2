@@ -1,13 +1,27 @@
 # Project Wiki Index
 
 ## Modules
-(empty — populated as each module is built)
+- [logger](modules/logger.md) — CsvLogger (8-column CSV, per-step step_time_ms, optional val fields) + RunState (run_state.json)
+- [data_loader](modules/data_loader.md) — Shakespeare download/tokenise, FineWeb-edu shards, DataLoader, factory helpers
+- [model](modules/model.md) — GPT architecture: RMSNorm, RotaryEmbedding, CausalSelfAttention (MHA/GQA/QK-Norm/RoPE), MLP (gelu/relu2/swiglu), Block, GPT (tie_embeddings), _EvalWrapper, _ContestWrapper, load_model()
+- [muon](modules/muon.md) — Muon optimizer (Newton-Schulz orthogonalization), _is_muon_eligible(), make_optimizer_groups()
+- [train](modules/train.md) — Single-run training pipeline: CLI, param assert (two-sided for local_test), VRAM preflight, compile fallback, per-optimizer cosine LR, per-step CSV logging, step-10 assertions, eval_interval, wall-clock termination, grad accum, plateau detection, checkpoint retention, OOM fallback, evaluate.py subprocess
+- [smoke_test](modules/smoke_test.md) — 20-step loss-descent sanity check: GPT + Muon+AdamW on CPU/GPU, asserts final_loss < initial_loss
+- [plot](modules/plot.md) — load_log(), plot_loss_curve(), plot_ppl_curve(), plot_comparison(); outputs to outputs/
+- [run_ablations](modules/run_ablations.md) — System-2 ablation pipeline orchestrator: 4 sequential runs, per-run plots, PPL comparison chart
+- [run_exploration](modules/run_exploration.md) — System-1 exploration pipeline orchestrator (Tasks 20-21)
+- [prepare_submission](modules/prepare_submission.md) — select best ablation run, copy artifacts to submission/
 
 ## Concepts
 (empty)
 
 ## Recent Decisions
-(empty)
+- [Include QK-Norm in final model](decisions/2026-05-01-qknorm-include-in-final.md) — QK-Norm doesn't improve PPL standalone but is a stability technique worth stacking; include use_qk_norm=True in final ablation
 
 ## Recent Learnings
-(empty)
+- [best_val_ppl not tracked for stage1 runs](learnings/2026-04-30-best-val-ppl-stage1.md) — stage1 best_val_ppl stayed inf; fixed in train.py + get_final_val_ppl() CSV fallback
+- [plot.py Unicode crash on Windows](learnings/2026-04-30-plot-unicode-windows.md) — em-dashes and arrows caused cp1252 UnicodeEncodeError; replaced with ASCII
+- [CUDA OOM from VRAM fragmentation between runs](learnings/2026-05-01-oom-fragmentation-qknorm.md) — stage1_qknorm OOM at step 151; fixed empty_cache, multi-tier fallback, AcceleratorError catch, pipeline skip+continue
+- [Duplicate pipeline processes from repeated restarts](learnings/2026-05-02-duplicate-pipeline-processes.md) — two simultaneous orchestrators crashed the machine; use WmiObject not Get-Process to detect cross-session python processes
+- [GQA crashes — torch._dynamo interceptor not reset after failed compile](learnings/2026-05-02-gqa-dynamo-not-reset.md) — compile probe failed on Windows; dynamo interceptor left live on raw_model; GQA repeat_interleave triggered silent C++ deadlock; fixed by torch._dynamo.reset() in except block
+- [GQA n_layer=16 requires gradient checkpointing on 6 GB VRAM](learnings/2026-05-02-gqa-gradient-checkpointing.md) — nvlddmkm Event 153 kills process at kernel level; n_layer=16 activation memory exceeds 6 GB; fixed by torch.utils.checkpoint wrapping each Block in GPT.forward()
