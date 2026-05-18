@@ -461,7 +461,7 @@ def _run_training_loop(
     # For LR schedule: when total_steps is the sentinel 10^9, use a finite estimate
     total_steps_sched = (
         total_steps
-        if total_steps < 10**8
+        if total_steps < 10**9
         else max(10000, config.get("warmup_iters", 100) * 10)
     )
 
@@ -609,7 +609,8 @@ def _run_training_loop(
         # ------------------------------------------------------------------
         # Step-10 assertions (run once at step 10)
         # ------------------------------------------------------------------
-        _early_tps.append(tokens_per_sec)
+        if not _step10_done:
+            _early_tps.append(tokens_per_sec)
         if step == 10 and not _step10_done:
             _step10_done = True
             # Assert dtype
