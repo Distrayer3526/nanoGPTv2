@@ -1,7 +1,7 @@
 # Project Wiki Index
 
 ## Modules
-- [logger](modules/logger.md) — CsvLogger (8-column CSV, per-step step_time_ms, optional val fields) + RunState (run_state.json)
+- [logger](modules/logger.md) — CsvLogger (7-column CSV: step/tokens_seen/train_loss/step_time_ms/tokens_per_sec/val_loss/val_ppl, optional val fields) + RunState (run_state.json)
 - [data_loader](modules/data_loader.md) — Shakespeare download/tokenise, FineWeb-edu shards, DataLoader, factory helpers
 - [model](modules/model.md) — GPT architecture: RMSNorm, RotaryEmbedding, CausalSelfAttention (MHA/GQA/QK-Norm/RoPE), MLP (gelu/relu2/swiglu), Block, GPT (tie_embeddings), _EvalWrapper, _ContestWrapper, load_model()
 - [muon](modules/muon.md) — Muon optimizer (Newton-Schulz orthogonalization), _is_muon_eligible(), make_optimizer_groups()
@@ -25,3 +25,5 @@
 - [Duplicate pipeline processes from repeated restarts](learnings/2026-05-02-duplicate-pipeline-processes.md) — two simultaneous orchestrators crashed the machine; use WmiObject not Get-Process to detect cross-session python processes
 - [GQA crashes — torch._dynamo interceptor not reset after failed compile](learnings/2026-05-02-gqa-dynamo-not-reset.md) — compile probe failed on Windows; dynamo interceptor left live on raw_model; GQA repeat_interleave triggered silent C++ deadlock; fixed by torch._dynamo.reset() in except block
 - [GQA n_layer=16 requires gradient checkpointing on 6 GB VRAM](learnings/2026-05-02-gqa-gradient-checkpointing.md) — nvlddmkm Event 153 kills process at kernel level; n_layer=16 activation memory exceeds 6 GB; fixed by torch.utils.checkpoint wrapping each Block in GPT.forward()
+- [CSV appends on fresh run — fixed by deleting before CsvLogger creation](learnings/2026-05-18-csv-appends-on-fresh-run.md) — CsvLogger always opens in append mode; fresh restarts produced repeated step sequences; fixed by deleting train_log.csv when not resuming from checkpoint
+- [Weight-tied embedding std=1.0 causes astronomically high initial perplexity](learnings/2026-05-18-tied-embedding-init-high-ppl.md) — no _init_weights() in model.py means nn.Embedding uses std=1.0; logit std ≈ 27.7 causes CE ≈ 497 nats at init; needs user approval to add _init_weights()

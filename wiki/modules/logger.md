@@ -2,7 +2,7 @@
 title: logger
 type: module
 source_files: logger.py
-last_updated: 2026-05-17
+last_updated: 2026-05-18
 ---
 
 # logger.py
@@ -13,9 +13,9 @@ Provides two classes for run bookkeeping.
 
 Append-mode CSV writer. File is created with a header on first open; subsequent opens append rows.
 
-**Columns (8-column schema):** `step`, `tokens_seen`, `train_loss`, `step_time_ms`, `val_loss`, `val_ppl`, `tokens_per_sec`, `timestamp`
+**Columns (7-column schema):** `step`, `tokens_seen`, `train_loss`, `step_time_ms`, `tokens_per_sec`, `val_loss`, `val_ppl`
 
-`step_time_ms` records wall-clock milliseconds for the training step (forward + backward + optimizer). It is inserted between `train_loss` and `val_loss`.
+`step_time_ms` records wall-clock milliseconds for the training step (forward + backward + optimizer). `tokens_per_sec` follows immediately after `step_time_ms`. `val_loss` and `val_ppl` are at the end. The `timestamp` column has been removed.
 
 **Optional val fields:** `val_loss` and `val_ppl` are `Optional[float]`. On non-val steps they are written as empty string (`""`), keeping the CSV well-formed for downstream readers that must handle sparse val data.
 
@@ -28,7 +28,7 @@ logger = CsvLogger(run_dir / "train_log.csv")
 logger.log(step, tokens_seen, train_loss, step_time_ms)
 
 # Val steps (all fields):
-logger.log(step, tokens_seen, train_loss, step_time_ms, val_loss=v_loss, val_ppl=v_ppl, tokens_per_sec=tps)
+logger.log(step, tokens_seen, train_loss, step_time_ms, tokens_per_sec=tps, val_loss=v_loss, val_ppl=v_ppl)
 
 rows = logger.read_rows()   # list[dict] of raw strings
 ```
@@ -41,9 +41,9 @@ def log(
     tokens_seen: int,
     train_loss: float,
     step_time_ms: float,
+    tokens_per_sec: float = 0.0,
     val_loss: Optional[float] = None,
     val_ppl: Optional[float] = None,
-    tokens_per_sec: float = 0.0,
 ) -> None: ...
 ```
 

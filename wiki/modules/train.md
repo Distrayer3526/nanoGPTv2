@@ -2,7 +2,7 @@
 title: train
 type: module
 source_files: train.py
-last_updated: 2026-05-17
+last_updated: 2026-05-18
 ---
 
 # train.py
@@ -84,6 +84,9 @@ Cosine decay with linear warmup via `get_lr()`:
 - Compile status matches expectation (compiled if `torch.compile` probe succeeded)
 - Throughput >= 1,000 tokens/sec (sanity check against pathological slowdowns)
 - Failures raise `AssertionError` and abort the run.
+
+### CSV Logger Initialization
+Before creating `CsvLogger`, `train.py` sets `is_resuming = False` and flips it to `True` inside the checkpoint load block. If `not is_resuming`, any existing `train_log.csv` in the run directory is deleted before `CsvLogger` is constructed. This ensures fresh runs start with a clean file. Resumed runs leave the existing CSV intact and append new rows.
 
 ### 10. Val evaluation
 Run every `eval_interval` steps (config key, default 250) and at the final step. Full single pass over val loader (up to `max_batches=200`). Logs to CSV via `CsvLogger`. Prints step/loss/ppl/tps to stdout.

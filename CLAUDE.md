@@ -72,7 +72,7 @@ wiki/             # project knowledge base
 - `pathlib.Path` everywhere — no hardcoded absolute paths
 - CSV logger for all training progress; bare `print()` only for startup messages and notifications
 - `padded_vocab_size = 50304` used internally; logits sliced to `50257` in `load_model()` only
-- CSV columns (8 total): step, tokens_seen, train_loss, step_time_ms, val_loss, val_ppl, tokens_per_sec, timestamp
+- CSV columns (7 total): step, tokens_seen, train_loss, step_time_ms, tokens_per_sec, val_loss, val_ppl
 - Checkpoint retention: latest mid-run + final only; earlier mid-run checkpoints deleted on new save
 - `torch.compile`: attempt with eager pre-flight probe; graceful fallback; log exception to `runs/<name>/compile_error.log`; single warning line; no notification
 - OOM fallback: VRAM pre-flight heuristic first; in-loop tiers: `batch_size 32→16→8→4`, `grad_accum 4→8→16→32`; logged to run state
