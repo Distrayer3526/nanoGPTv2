@@ -24,7 +24,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-
 # ---------------------------------------------------------------------------
 # RMSNorm
 # ---------------------------------------------------------------------------
@@ -269,8 +268,7 @@ class CausalSelfAttention(nn.Module):
         else:
             # GQA: separate Q and KV projections packed into one Linear
             q_dim = self.n_head * self.head_dim
-            kv_dim = 2 * self.n_kv_head * self.head_dim
-            attn_out = self.c_attn(x)  # (B, T, q_dim + kv_dim)
+            attn_out = self.c_attn(x)  # (B, T, q_dim + 2*n_kv_head*head_dim)
             q_all = attn_out[:, :, :q_dim]           # (B, T, n_head*head_dim)
             kv_all = attn_out[:, :, q_dim:]          # (B, T, 2*n_kv_head*head_dim)
 
@@ -293,8 +291,10 @@ class CausalSelfAttention(nn.Module):
             # The two approaches are mathematically identical.
             repeat = self.n_head // self.n_kv_head
             # GQA: expand KV heads via broadcast+copy, avoiding repeat_interleave kernel
-            k = k.unsqueeze(2).expand(-1, -1, repeat, -1, -1).reshape(B, self.n_head, T, self.head_dim).contiguous()
-            v = v.unsqueeze(2).expand(-1, -1, repeat, -1, -1).reshape(B, self.n_head, T, self.head_dim).contiguous()
+            k = k.unsqueeze(2).expand(-1, -1, repeat, -1, -1)
+            k = k.reshape(B, self.n_head, T, self.head_dim).contiguous()
+            v = v.unsqueeze(2).expand(-1, -1, repeat, -1, -1)
+            v = v.reshape(B, self.n_head, T, self.head_dim).contiguous()
 
         # Optional QK-Norm: normalize Q and K to unit RMS before attention scores.
         # Applied after head reshaping, before RoPE (order per original QK-Norm paper).
@@ -647,8 +647,8 @@ class GPT(nn.Module):
             ValueError: If run_name is not found in either config list.
         """
         # Lazy imports to avoid circular dependency at module load time
-        from configs.exploration_runs import EXPLORATION_RUNS
         from configs.ablation_runs import ABLATION_RUNS
+        from configs.exploration_runs import EXPLORATION_RUNS
 
         config: Optional[dict] = None
         for cfg in EXPLORATION_RUNS + ABLATION_RUNS:

@@ -1,0 +1,6 @@
+[tool.ruff]
+line-length = 100
+exclude = ["runs", "outputs", "data", "submission", "wiki", "memory", ".claude", "../nanoGPT"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
