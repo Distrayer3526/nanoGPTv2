@@ -193,6 +193,7 @@ def _save_checkpoint(
     run_state: RunState,
     prev_mid_run_ckpt: Optional[Path],
     use_muon: bool,
+    train_loader=None,  # DataLoader | None — for loader state serialization
 ) -> Path:
     """Save a checkpoint and maintain retention policy.
 
@@ -213,6 +214,8 @@ def _save_checkpoint(
         run_state: RunState object to update last_checkpoint.
         prev_mid_run_ckpt: Path of the previous mid-run checkpoint to delete.
         use_muon: Whether the optimizer is a (muon, adamw) tuple.
+        train_loader: Optional DataLoader; if provided, its position state is
+            serialized into the checkpoint under ``"train_loader_state"``.
 
     Returns:
         Path to the newly written checkpoint file.
@@ -232,6 +235,9 @@ def _save_checkpoint(
         "step": step,
         "tokens_seen": tokens_seen,
         "val_ppl": val_ppl,
+        # Serialize data-loader position so resuming continues from the exact
+        # next batch rather than rewinding to the start of the shard.
+        "train_loader_state": train_loader.get_state() if train_loader is not None else None,
     }
 
     if is_final:
@@ -410,6 +416,7 @@ def _run_training_loop(
     teacher_model,  # Optional HuggingFace model, or None
     batch_size: int,
     grad_accum: int,
+    train_loader_state: Optional[dict] = None,
 ) -> None:
     """Inner training loop (wrapped for OOM fallback).
 
@@ -440,11 +447,24 @@ def _run_training_loop(
         teacher_model: HuggingFace teacher model for distillation, or None.
         batch_size: Micro-batch size (may differ from config if OOM fallback).
         grad_accum: Gradient accumulation steps (may differ if OOM fallback).
+        train_loader_state: Optional dict from a previous checkpoint's
+            ``get_state()``; if provided, the train loader is restored to
+            exactly this position after initialisation so resuming continues
+            from the next unconsumed batch.
     """
     # Override config's batch_size with the effective batch_size (may be smaller
     # after VRAM pre-flight reduction or OOM fallback).
     effective_config = {**config, "batch_size": batch_size}
     train_loader = get_train_loader(effective_config, device)
+
+    # Restore loader position from checkpoint if available (Change 3).
+    if train_loader_state is not None:
+        train_loader.set_state(train_loader_state)
+        print(
+            f"Resumed data loader: shard_idx={train_loader_state['shard_idx']}, "
+            f"pos={train_loader_state['pos']}"
+        )
+
     val_loader = get_val_loader(effective_config, device, max_batches=200)
 
     seq_len = config["seq_len"]
@@ -485,302 +505,333 @@ def _run_training_loop(
     _early_tps: list[float] = []  # collect tok/s for steps 0-9
     start_time = time.perf_counter()  # for wall-clock termination
 
-    for step in range(start_step, total_steps):
+    # Default in case interrupt fires before first iteration.
+    step = start_step
 
-        # ------------------------------------------------------------------
-        # 1. --kill-at-step check
-        # ------------------------------------------------------------------
-        if kill_at_step is not None and step == kill_at_step:
-            raise KeyboardInterrupt(f"--kill-at-step {kill_at_step} reached")
+    try:
+        for step in range(start_step, total_steps):
 
-        # ------------------------------------------------------------------
-        # 2. LR update on all param groups
-        # ------------------------------------------------------------------
-        if use_muon and "muon_lr" in config:
-            # Per-optimizer LR scheduling: each group scales from its initial lr
-            lr_ratio = get_lr(
-                step,
-                actual_warmup,
-                total_steps_sched,
-                1.0,
-                config.get("min_lr_ratio", 0.1),
-            )
-            muon_opt, adamw_opt = optimizer
-            for group in muon_opt.param_groups:
-                group["lr"] = config["muon_lr"] * lr_ratio
-            for group in adamw_opt.param_groups:
-                group["lr"] = config["adamw_lr"] * lr_ratio
-        else:
-            lr = get_lr(step, actual_warmup, total_steps_sched, max_lr, min_lr)
-            if use_muon:
+            # ------------------------------------------------------------------
+            # 1. --kill-at-step check (fires before this step is processed so
+            #    the current step is NOT logged to CSV; the emergency checkpoint
+            #    in the except block uses step=step (not step+1) so the resume
+            #    starts at exactly this step with no gap in the CSV).
+            # ------------------------------------------------------------------
+            if kill_at_step is not None and step == kill_at_step:
+                raise KeyboardInterrupt(f"--kill-at-step {kill_at_step} reached")
+
+            # ------------------------------------------------------------------
+            # 2. LR update on all param groups
+            # ------------------------------------------------------------------
+            if use_muon and "muon_lr" in config:
+                # Per-optimizer LR scheduling: each group scales from its initial lr
+                lr_ratio = get_lr(
+                    step,
+                    actual_warmup,
+                    total_steps_sched,
+                    1.0,
+                    config.get("min_lr_ratio", 0.1),
+                )
                 muon_opt, adamw_opt = optimizer
                 for group in muon_opt.param_groups:
-                    group["lr"] = lr
+                    group["lr"] = config["muon_lr"] * lr_ratio
                 for group in adamw_opt.param_groups:
-                    group["lr"] = lr
+                    group["lr"] = config["adamw_lr"] * lr_ratio
             else:
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-
-        # ------------------------------------------------------------------
-        # 3. Zero gradients
-        # ------------------------------------------------------------------
-        if use_muon:
-            muon_opt, adamw_opt = optimizer
-            muon_opt.zero_grad(set_to_none=True)
-            adamw_opt.zero_grad(set_to_none=True)
-        else:
-            optimizer.zero_grad(set_to_none=True)
-
-        # ------------------------------------------------------------------
-        # 4. Gradient accumulation: grad_accum micro-steps
-        # ------------------------------------------------------------------
-        step_start_time = time.perf_counter()
-        train_loss_accum = 0.0
-
-        model.train()
-
-        for _micro in range(grad_accum):
-            x, y = train_loader.next_batch()
-
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                logits, _ = model(x)
-                # Slice logits from padded_vocab_size (50304) to actual vocab_size (50257)
-                logits_vocab = logits[:, :, :vocab_size]
-
-                if teacher_model is not None:
-                    # Knowledge distillation: CE + 0.5 * KL
-                    with torch.no_grad():
-                        teacher_out = teacher_model(x)
-                        teacher_logits = teacher_out.logits[:, :, :vocab_size]
-
-                    ce_loss = F.cross_entropy(
-                        logits_vocab.reshape(-1, vocab_size),
-                        y.reshape(-1),
-                    )
-                    kl_loss = F.kl_div(
-                        F.log_softmax(logits_vocab.reshape(-1, vocab_size), dim=-1),
-                        F.softmax(teacher_logits.reshape(-1, vocab_size), dim=-1),
-                        reduction="batchmean",
-                    )
-                    loss = ce_loss + 0.5 * kl_loss
+                lr = get_lr(step, actual_warmup, total_steps_sched, max_lr, min_lr)
+                if use_muon:
+                    muon_opt, adamw_opt = optimizer
+                    for group in muon_opt.param_groups:
+                        group["lr"] = lr
+                    for group in adamw_opt.param_groups:
+                        group["lr"] = lr
                 else:
-                    loss = F.cross_entropy(
-                        logits_vocab.reshape(-1, vocab_size),
-                        y.reshape(-1),
-                    )
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
 
-                # Scale loss by grad_accum so gradient magnitudes stay consistent
-                loss = loss / grad_accum
+            # ------------------------------------------------------------------
+            # 3. Zero gradients
+            # ------------------------------------------------------------------
+            if use_muon:
+                muon_opt, adamw_opt = optimizer
+                muon_opt.zero_grad(set_to_none=True)
+                adamw_opt.zero_grad(set_to_none=True)
+            else:
+                optimizer.zero_grad(set_to_none=True)
 
-            loss.backward()
-            train_loss_accum += loss.item()
+            # ------------------------------------------------------------------
+            # 4. Gradient accumulation: grad_accum micro-steps
+            # ------------------------------------------------------------------
+            step_start_time = time.perf_counter()
+            train_loss_accum = 0.0
 
-        # ------------------------------------------------------------------
-        # 5. Gradient clipping
-        # ------------------------------------------------------------------
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            model.train()
 
-        # ------------------------------------------------------------------
-        # 6. Optimizer step(s)
-        # ------------------------------------------------------------------
-        if use_muon:
-            muon_opt.step()
-            adamw_opt.step()
-        else:
-            optimizer.step()
+            for _micro in range(grad_accum):
+                x, y = train_loader.next_batch()
 
-        # ------------------------------------------------------------------
-        # 7. Track tokens_seen
-        # ------------------------------------------------------------------
-        tokens_seen += tokens_per_step
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                    logits, _ = model(x)
+                    # Slice logits from padded_vocab_size (50304) to actual vocab_size (50257)
+                    logits_vocab = logits[:, :, :vocab_size]
 
-        # ------------------------------------------------------------------
-        # 8. Measure tokens_per_sec
-        # ------------------------------------------------------------------
-        step_wall_time = time.perf_counter() - step_start_time
-        tokens_per_sec = tokens_per_step / max(step_wall_time, 1e-9)
+                    if teacher_model is not None:
+                        # Knowledge distillation: CE + 0.5 * KL
+                        with torch.no_grad():
+                            teacher_out = teacher_model(x)
+                            teacher_logits = teacher_out.logits[:, :, :vocab_size]
 
-        # Update rolling throughput window (keep last 2)
-        tps_window.append(tokens_per_sec)
-        if len(tps_window) > 2:
-            tps_window.pop(0)
-
-        # ------------------------------------------------------------------
-        # Step-10 assertions (run once at step 10)
-        # ------------------------------------------------------------------
-        if not _step10_done:
-            _early_tps.append(tokens_per_sec)
-        if step == 10 and not _step10_done:
-            _step10_done = True
-            # Assert dtype
-            assert next(raw_model.parameters()).dtype == torch.bfloat16, (
-                f"Expected bfloat16, got {next(raw_model.parameters()).dtype}"
-            )
-            # Compile check
-            if model is raw_model:
-                print("WARNING: running without torch.compile")
-            # Throughput check
-            threshold = config.get("throughput_threshold", 0)
-            if threshold > 0 and _early_tps:
-                sorted_tps = sorted(_early_tps)
-                median_tps = sorted_tps[len(sorted_tps) // 2]
-                if median_tps < threshold:
-                    raise RuntimeError(
-                        f"Throughput {median_tps:.0f} tok/s below threshold {threshold}"
-                    )
-
-        # ------------------------------------------------------------------
-        # 9. Val eval every eval_interval steps (and at the final step)
-        # ------------------------------------------------------------------
-        eval_interval = config.get("eval_interval", 250)
-        is_final_step = (step + 1) == total_steps
-        do_val = (step % eval_interval == (eval_interval - 1)) or is_final_step
-
-        _step_val_loss: Optional[float] = None
-        _step_val_ppl: Optional[float] = None
-
-        if do_val:
-            model.eval()
-            val_loader.reset()
-            val_loss_accum = 0.0
-            val_batches = 0
-
-            with torch.no_grad():
-                while not val_loader.tokens_exhausted:
-                    try:
-                        vx, vy = val_loader.next_batch()
-                    except StopIteration:
-                        # Data loader signals exhaustion via exception on the
-                        # last partial batch — treat as end of val data.
-                        break
-                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                        vlogits, _ = model(vx)
-                        vl = F.cross_entropy(
-                            vlogits[:, :, :vocab_size].reshape(-1, vocab_size),
-                            vy.reshape(-1),
+                        ce_loss = F.cross_entropy(
+                            logits_vocab.reshape(-1, vocab_size),
+                            y.reshape(-1),
                         )
-                    val_loss_accum += vl.item()
-                    val_batches += 1
+                        kl_loss = F.kl_div(
+                            F.log_softmax(logits_vocab.reshape(-1, vocab_size), dim=-1),
+                            F.softmax(teacher_logits.reshape(-1, vocab_size), dim=-1),
+                            reduction="batchmean",
+                        )
+                        loss = ce_loss + 0.5 * kl_loss
+                    else:
+                        loss = F.cross_entropy(
+                            logits_vocab.reshape(-1, vocab_size),
+                            y.reshape(-1),
+                        )
 
-            val_loss = val_loss_accum / max(1, val_batches)
-            val_ppl = math.exp(val_loss)
-            current_val_ppl = val_ppl
-            _step_val_loss = val_loss
-            _step_val_ppl = val_ppl
+                    # Scale loss by grad_accum so gradient magnitudes stay consistent
+                    loss = loss / grad_accum
 
-            print(
-                f"step {step + 1}/{total_steps} | "
-                f"train_loss={train_loss_accum:.4f} | "
-                f"val_loss={val_loss:.4f} | val_ppl={val_ppl:.2f} | "
-                f"tokens/s={tokens_per_sec:.0f}"
-            )
+                loss.backward()
+                train_loss_accum += loss.item()
 
-            # --------------------------------------------------------------
-            # Throughput stall detection
-            # --------------------------------------------------------------
-            if len(tps_window) == 2 and all(t < 100.0 for t in tps_window):
-                send_notification(
-                    "nanoGPTv2 — STALL",
-                    f"Throughput stalled in {run_name}",
-                    run_dir,
-                )
-                run_state.status = "failed"
-                run_state.save()
-                raise RuntimeError("Throughput stall detected")
+            # ------------------------------------------------------------------
+            # 5. Gradient clipping
+            # ------------------------------------------------------------------
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
 
-            # --------------------------------------------------------------
-            # Plateau detection (stage2 / ablation / final only)
-            # Also updates best_val_ppl unconditionally for ALL run types so
-            # that run_state.json always reflects the true best PPL seen,
-            # enabling get_final_val_ppl() to work correctly for stage1 runs.
-            # --------------------------------------------------------------
-            if plateau_active:
-                if val_ppl < best_val_ppl - 0.01:
-                    # Improvement — reset counter
-                    best_val_ppl = val_ppl
-                    plateau_counter = 0
-                else:
-                    # No significant improvement — accumulate
-                    plateau_counter += 250
-
-                run_state.plateau_counter = plateau_counter
-
-                if plateau_counter >= 700:
-                    run_state.status = "early_stopped"
-                    run_state.completed_at = datetime.now(timezone.utc).isoformat()
-                    run_state.save()
-                    print(
-                        f"Plateau: no improvement for {plateau_counter} steps. "
-                        "Early stopping."
-                    )
-                    break  # exit training loop cleanly
+            # ------------------------------------------------------------------
+            # 6. Optimizer step(s)
+            # ------------------------------------------------------------------
+            if use_muon:
+                muon_opt.step()
+                adamw_opt.step()
             else:
-                # For non-plateau run types, still track the rolling minimum.
-                if val_ppl < best_val_ppl:
-                    best_val_ppl = val_ppl
+                optimizer.step()
 
-            # Persist best_val_ppl for every run type (plateau or not).
-            run_state.best_val_ppl = best_val_ppl
+            # ------------------------------------------------------------------
+            # 7. Track tokens_seen
+            # ------------------------------------------------------------------
+            tokens_seen += tokens_per_step
 
-        # ------------------------------------------------------------------
-        # Per-step CSV logging (fires every step)
-        # ------------------------------------------------------------------
-        csv_logger.log(
-            step=step + 1,
-            tokens_seen=tokens_seen,
-            train_loss=train_loss_accum,
-            step_time_ms=step_wall_time * 1000.0,
-            val_loss=_step_val_loss,
-            val_ppl=_step_val_ppl,
-            tokens_per_sec=tokens_per_sec,
-        )
+            # ------------------------------------------------------------------
+            # 8. Measure tokens_per_sec
+            # ------------------------------------------------------------------
+            step_wall_time = time.perf_counter() - step_start_time
+            tokens_per_sec = tokens_per_step / max(step_wall_time, 1e-9)
 
-        # ------------------------------------------------------------------
-        # 10. Checkpoint every 500 steps (skip the very last step — that's final)
-        # ------------------------------------------------------------------
-        if (step + 1) % 500 == 0 and not is_final_step:
-            new_ckpt = _save_checkpoint(
-                run_dir=run_dir,
-                model=model,
-                optimizer=optimizer,
-                config=config,
+            # Update rolling throughput window (keep last 2)
+            tps_window.append(tokens_per_sec)
+            if len(tps_window) > 2:
+                tps_window.pop(0)
+
+            # ------------------------------------------------------------------
+            # Step-10 assertions (run once at step 10)
+            # ------------------------------------------------------------------
+            if not _step10_done:
+                _early_tps.append(tokens_per_sec)
+            if step == 10 and not _step10_done:
+                _step10_done = True
+                # Assert dtype
+                assert next(raw_model.parameters()).dtype == torch.bfloat16, (
+                    f"Expected bfloat16, got {next(raw_model.parameters()).dtype}"
+                )
+                # Compile check
+                if model is raw_model:
+                    print("WARNING: running without torch.compile")
+                # Throughput check
+                threshold = config.get("throughput_threshold", 0)
+                if threshold > 0 and _early_tps:
+                    sorted_tps = sorted(_early_tps)
+                    median_tps = sorted_tps[len(sorted_tps) // 2]
+                    if median_tps < threshold:
+                        raise RuntimeError(
+                            f"Throughput {median_tps:.0f} tok/s below threshold {threshold}"
+                        )
+
+            # ------------------------------------------------------------------
+            # 9. Val eval every eval_interval steps (and at the final step)
+            # ------------------------------------------------------------------
+            eval_interval = config.get("eval_interval", 250)
+            is_final_step = (step + 1) == total_steps
+            do_val = (step % eval_interval == (eval_interval - 1)) or is_final_step
+
+            _step_val_loss: Optional[float] = None
+            _step_val_ppl: Optional[float] = None
+
+            if do_val:
+                model.eval()
+                val_loader.reset()
+                val_loss_accum = 0.0
+                val_batches = 0
+
+                with torch.no_grad():
+                    while not val_loader.tokens_exhausted:
+                        try:
+                            vx, vy = val_loader.next_batch()
+                        except StopIteration:
+                            # Data loader signals exhaustion via exception on the
+                            # last partial batch — treat as end of val data.
+                            break
+                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                            vlogits, _ = model(vx)
+                            vl = F.cross_entropy(
+                                vlogits[:, :, :vocab_size].reshape(-1, vocab_size),
+                                vy.reshape(-1),
+                            )
+                        val_loss_accum += vl.item()
+                        val_batches += 1
+
+                val_loss = val_loss_accum / max(1, val_batches)
+                val_ppl = math.exp(val_loss)
+                current_val_ppl = val_ppl
+                _step_val_loss = val_loss
+                _step_val_ppl = val_ppl
+
+                print(
+                    f"step {step + 1}/{total_steps} | "
+                    f"train_loss={train_loss_accum:.4f} | "
+                    f"val_loss={val_loss:.4f} | val_ppl={val_ppl:.2f} | "
+                    f"tokens/s={tokens_per_sec:.0f}"
+                )
+
+                # --------------------------------------------------------------
+                # Throughput stall detection
+                # --------------------------------------------------------------
+                if len(tps_window) == 2 and all(t < 100.0 for t in tps_window):
+                    send_notification(
+                        "nanoGPTv2 — STALL",
+                        f"Throughput stalled in {run_name}",
+                        run_dir,
+                    )
+                    run_state.status = "failed"
+                    run_state.save()
+                    raise RuntimeError("Throughput stall detected")
+
+                # --------------------------------------------------------------
+                # Plateau detection (stage2 / ablation / final only)
+                # Also updates best_val_ppl unconditionally for ALL run types so
+                # that run_state.json always reflects the true best PPL seen,
+                # enabling get_final_val_ppl() to work correctly for stage1 runs.
+                # --------------------------------------------------------------
+                if plateau_active:
+                    if val_ppl < best_val_ppl - 0.01:
+                        # Improvement — reset counter
+                        best_val_ppl = val_ppl
+                        plateau_counter = 0
+                    else:
+                        # No significant improvement — accumulate
+                        plateau_counter += 250
+
+                    run_state.plateau_counter = plateau_counter
+
+                    if plateau_counter >= 700:
+                        run_state.status = "early_stopped"
+                        run_state.completed_at = datetime.now(timezone.utc).isoformat()
+                        run_state.save()
+                        print(
+                            f"Plateau: no improvement for {plateau_counter} steps. "
+                            "Early stopping."
+                        )
+                        break  # exit training loop cleanly
+                else:
+                    # For non-plateau run types, still track the rolling minimum.
+                    if val_ppl < best_val_ppl:
+                        best_val_ppl = val_ppl
+
+                # Persist best_val_ppl for every run type (plateau or not).
+                run_state.best_val_ppl = best_val_ppl
+
+            # ------------------------------------------------------------------
+            # Per-step CSV logging (fires every step)
+            # ------------------------------------------------------------------
+            csv_logger.log(
                 step=step + 1,
                 tokens_seen=tokens_seen,
-                val_ppl=current_val_ppl,
-                is_final=False,
-                run_state=run_state,
-                prev_mid_run_ckpt=prev_mid_run_ckpt,
-                use_muon=use_muon,
+                train_loss=train_loss_accum,
+                step_time_ms=step_wall_time * 1000.0,
+                val_loss=_step_val_loss,
+                val_ppl=_step_val_ppl,
+                tokens_per_sec=tokens_per_sec,
             )
-            prev_mid_run_ckpt = new_ckpt
 
-        # ------------------------------------------------------------------
-        # 11. Update run_state after each step
-        # ------------------------------------------------------------------
-        run_state.current_step = step + 1
-        run_state.tokens_seen = tokens_seen
+            # ------------------------------------------------------------------
+            # 10. Checkpoint every 500 steps (skip the very last step — that's final)
+            # ------------------------------------------------------------------
+            if (step + 1) % 500 == 0 and not is_final_step:
+                new_ckpt = _save_checkpoint(
+                    run_dir=run_dir,
+                    model=model,
+                    optimizer=optimizer,
+                    config=config,
+                    step=step + 1,
+                    tokens_seen=tokens_seen,
+                    val_ppl=current_val_ppl,
+                    is_final=False,
+                    run_state=run_state,
+                    prev_mid_run_ckpt=prev_mid_run_ckpt,
+                    use_muon=use_muon,
+                    train_loader=train_loader,
+                )
+                prev_mid_run_ckpt = new_ckpt
+
+            # ------------------------------------------------------------------
+            # 11. Update run_state after each step
+            # ------------------------------------------------------------------
+            run_state.current_step = step + 1
+            run_state.tokens_seen = tokens_seen
+            run_state.save()
+
+            # ------------------------------------------------------------------
+            # 12. Flush CUDA cache every 50 steps to reduce fragmentation buildup
+            # ------------------------------------------------------------------
+            if step % 50 == 0 and device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            # ------------------------------------------------------------------
+            # Wall-clock termination
+            # ------------------------------------------------------------------
+            if (
+                "max_minutes" in config
+                and (time.perf_counter() - start_time) >= config["max_minutes"] * 60
+            ):
+                print(
+                    f"Wall-clock limit ({config['max_minutes']} min) reached at "
+                    f"step {step + 1}. Stopping."
+                )
+                break
+
+    except (KeyboardInterrupt, SystemExit):
+        print("\nInterrupt received — saving emergency checkpoint...")
+        # Save with step=step (not step+1): the current step was NOT yet processed
+        # (kill fires at the TOP of the loop, before any work for this step).
+        # Resume will start at exactly step, continuing from the last logged row
+        # with no gap in the CSV.
+        _save_checkpoint(
+            run_dir=run_dir,
+            model=model,
+            optimizer=optimizer,
+            config=config,
+            step=step,
+            tokens_seen=tokens_seen,
+            val_ppl=current_val_ppl,
+            is_final=False,
+            run_state=run_state,
+            prev_mid_run_ckpt=prev_mid_run_ckpt,
+            use_muon=use_muon,
+            train_loader=train_loader,
+        )
+        run_state.status = "interrupted"
         run_state.save()
-
-        # ------------------------------------------------------------------
-        # 12. Flush CUDA cache every 50 steps to reduce fragmentation buildup
-        # ------------------------------------------------------------------
-        if step % 50 == 0 and device.type == "cuda":
-            torch.cuda.empty_cache()
-
-        # ------------------------------------------------------------------
-        # Wall-clock termination
-        # ------------------------------------------------------------------
-        if (
-            "max_minutes" in config
-            and (time.perf_counter() - start_time) >= config["max_minutes"] * 60
-        ):
-            print(
-                f"Wall-clock limit ({config['max_minutes']} min) reached at "
-                f"step {step + 1}. Stopping."
-            )
-            break
-
+        raise
     # After loop ends (normally or via plateau break): save final checkpoint
     _save_checkpoint(
         run_dir=run_dir,
@@ -794,6 +845,7 @@ def _run_training_loop(
         run_state=run_state,
         prev_mid_run_ckpt=prev_mid_run_ckpt,
         use_muon=use_muon,
+        train_loader=train_loader,
     )
 
 
@@ -960,6 +1012,9 @@ def train(
     tokens_seen = 0
     checkpoint_path = run_dir / "checkpoint.pt"
     is_resuming = False
+    # Loader state captured from checkpoint; applied inside _run_training_loop
+    # after the loader is constructed (the loader is built there, not here).
+    _resumed_loader_state: Optional[dict] = None
 
     if checkpoint_path.exists():
         print(f"Loading checkpoint from {checkpoint_path}")
@@ -979,6 +1034,10 @@ def train(
         tokens_seen = ckpt["tokens_seen"]
         is_resuming = True
         print(f"Resuming from step {start_step}, tokens_seen={tokens_seen:,}")
+
+        # Capture serialized loader position (may be absent in old checkpoints).
+        if "train_loader_state" in ckpt and ckpt["train_loader_state"] is not None:
+            _resumed_loader_state = ckpt["train_loader_state"]
 
     # ------------------------------------------------------------------
     # Derived training constants
@@ -1084,12 +1143,14 @@ def train(
     run_state.save()
 
     # ------------------------------------------------------------------
-    # --kill-at-step guard: only valid for shakespeare or stage1 run types
+    # --kill-at-step guard: only valid for shakespeare, stage1, local_test, production
     # ------------------------------------------------------------------
-    if kill_at_step is not None and run_type not in ("shakespeare", "stage1", "local_test"):
+    if kill_at_step is not None and run_type not in (
+        "shakespeare", "stage1", "local_test", "production"
+    ):
         print(
-            f"ERROR: --kill-at-step is only valid for 'shakespeare' or 'stage1' "
-            f"run_type; got run_type={run_type!r}"
+            f"ERROR: --kill-at-step is only valid for 'shakespeare', 'stage1', "
+            f"'local_test', or 'production' run_type; got run_type={run_type!r}"
         )
         sys.exit(1)
 
@@ -1128,6 +1189,7 @@ def train(
             teacher_model=teacher_model,
             batch_size=b,
             grad_accum=g,
+            train_loader_state=_resumed_loader_state,
         )
 
     # OOM fallback: spec requires batch_size 32→16, grad_accum 4→8 on OOM.
@@ -1203,7 +1265,7 @@ def train(
     # Contest evaluate.py subprocess (Task 19 partial)
     # Only when run completed normally and is not a shakespeare smoke test
     # ------------------------------------------------------------------
-    if run_state.status == "completed" and config["run_type"] != "shakespeare":
+    if run_state.status == "completed" and config["run_type"] not in ("shakespeare", "local_test"):
         val_bin = Path("../nanoGPT/data/fineweb-edu/val.bin")
         if val_bin.exists():
             result = subprocess.run(

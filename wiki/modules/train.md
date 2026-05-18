@@ -48,7 +48,10 @@ Creates `runs/<run_name>/`, writes `config.json`, and copies `model.py` into the
 Before starting, estimates peak training VRAM using `activation_gb ≈ (bs/8) * 1.23 GB` plus cross-entropy tensor overhead. If the estimate exceeds 75% of free VRAM, reduces `batch_size` to 16 (then 8 if still too large) and compensates with proportionally larger `grad_accum`.
 
 ### 6. Checkpoint resume
-If `runs/<run_name>/checkpoint.pt` exists, loads model and optimizer state dicts, restores `start_step` and `tokens_seen`.
+If `runs/<run_name>/checkpoint.pt` exists, loads model and optimizer state dicts, restores `start_step` and `tokens_seen`. If the checkpoint contains `"train_loader_state"`, the data loader position is also restored inside `_run_training_loop` after the loader is constructed. A confirmation line is printed:
+```
+Resumed data loader: shard_idx=<N>, pos=<P>
+```
 
 ### 7. Token budget and wall-clock termination
 
@@ -110,6 +113,12 @@ Saved every 500 steps (mid-run) and at end of training (final).
 | `checkpoint_final.pt`        | Final checkpoint after training completes|
 | `checkpoint.pt`              | Always a copy of the most recent file    |
 
+**Checkpoint dict keys** (as of 2026-05-18):
+- `model_state_dict`, `optimizer_state`, `config`, `step`, `tokens_seen`, `val_ppl`
+- `train_loader_state`: `{"shard_idx": int, "pos": int}` — position of the next unconsumed batch; `None` if no loader was passed (old callers). Used to restore the data loader on resume so training does not replay already-consumed data.
+
+**SIGINT / SystemExit flush**: the training loop is wrapped in `try/except (KeyboardInterrupt, SystemExit)`. On interrupt, an emergency mid-run checkpoint is saved (with loader state), `run_state.status` is set to `"interrupted"`, and the exception is re-raised so the process terminates. The normal post-loop final checkpoint is **not** written on interrupt.
+
 ### 12. OOM fallback
 `torch.cuda.empty_cache()` is called before the training loop starts to clear VRAM fragmentation from prior runs.
 
@@ -130,9 +139,17 @@ python ../nanoGPT/evaluate.py --model_dir runs/<run_name>/ --data ../nanoGPT/dat
 ```
 Prints stdout/stderr from the subprocess. Skipped if `val.bin` does not exist.
 
+## run_type="production"
+
+The `production` run type (used by `production_2b`) behaves as follows:
+- Plateau detection is **inactive** (plateau only activates for `stage2`, `ablation`, `final`)
+- `--kill-at-step` is allowed (added to the guard allowlist for smoke testing)
+- Contest `evaluate.py` fires at end of completed run (not skipped like `local_test`)
+- Parameter count assertion is **one-sided** (`n_params <= 100_000_000`) — same as non-local-test runs
+
 ## Error Handling
 
-- **KeyboardInterrupt** (from `--kill-at-step` or user Ctrl-C): prints step number, propagates to orchestrator.
+- **KeyboardInterrupt / SystemExit** (in `_run_training_loop`): saves emergency checkpoint with loader state, sets `run_state.status = "interrupted"`, re-raises. The higher-level `main()` `except KeyboardInterrupt` handler then prints the step number and propagates to the orchestrator.
 - **Unexpected exception**: writes `runs/<run_name>/NEEDS_ATTENTION.txt` with traceback and recovery instructions, fires Windows toast notification (via `winotify`), marks run as `failed` in `run_state.json`, re-raises.
 
 ## Public Functions
