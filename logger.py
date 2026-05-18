@@ -17,8 +17,8 @@ from typing import Optional
 class CsvLogger:
     """Append-mode CSV logger for training progress.
 
-    Columns: step, tokens_seen, train_loss, step_time_ms, val_loss, val_ppl,
-             tokens_per_sec, timestamp
+    Columns: step, tokens_seen, train_loss, step_time_ms, tokens_per_sec,
+             val_loss, val_ppl
 
     Constraint: when val_loss is provided, val_ppl equals exp(val_loss).
     The log() method recomputes val_ppl = math.exp(val_loss) to guarantee this.
@@ -31,10 +31,9 @@ class CsvLogger:
         "tokens_seen",
         "train_loss",
         "step_time_ms",
+        "tokens_per_sec",
         "val_loss",
         "val_ppl",
-        "tokens_per_sec",
-        "timestamp",
     ]
 
     def __init__(self, log_path: Path) -> None:
@@ -83,10 +82,9 @@ class CsvLogger:
             "tokens_seen": tokens_seen,
             "train_loss": train_loss,
             "step_time_ms": step_time_ms,
+            "tokens_per_sec": tokens_per_sec,
             "val_loss": val_loss if val_loss is not None else "",
             "val_ppl": math.exp(val_loss) if val_loss is not None else "",
-            "tokens_per_sec": tokens_per_sec,
-            "timestamp": datetime.utcnow().isoformat(),
         }
         with self._log_path.open("a", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=self.COLUMNS)

@@ -959,6 +959,7 @@ def train(
     start_step = 0
     tokens_seen = 0
     checkpoint_path = run_dir / "checkpoint.pt"
+    is_resuming = False
 
     if checkpoint_path.exists():
         print(f"Loading checkpoint from {checkpoint_path}")
@@ -976,6 +977,7 @@ def train(
 
         start_step = ckpt["step"]
         tokens_seen = ckpt["tokens_seen"]
+        is_resuming = True
         print(f"Resuming from step {start_step}, tokens_seen={tokens_seen:,}")
 
     # ------------------------------------------------------------------
@@ -1071,6 +1073,10 @@ def train(
     # ------------------------------------------------------------------
     # CSV logger and run state
     # ------------------------------------------------------------------
+    if not is_resuming:
+        log_path = run_dir / "train_log.csv"
+        if log_path.exists():
+            log_path.unlink()
     csv_logger = CsvLogger(run_dir / "train_log.csv")
     run_state = RunState.load_or_create(run_dir, run_name)
     run_state.status = "running"
