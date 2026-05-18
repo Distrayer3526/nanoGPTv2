@@ -11,5 +11,6 @@ build/
 .pytest_cache/
 runs/*/checkpoint.pt
 runs/*/compile_error.log
+runs/_archive/
 outputs/*.png
 submission/checkpoint.pt
