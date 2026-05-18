@@ -2,7 +2,7 @@
 title: model
 type: module
 source_files: model.py
-last_updated: 2026-05-17
+last_updated: 2026-05-18
 ---
 
 # model.py
@@ -121,6 +121,35 @@ When `config["tie_embeddings"] == True`, `lm_head.weight` is set equal to `trans
 - Must be applied after `__init__` completes, before any optimizer group is formed — the tied weight must appear in exactly one optimizer group.
 - Muon eligibility check (`param.ndim == 2`) still holds; the shared weight is counted once.
 - `load_model()` re-applies the tie after loading `model_state_dict` so contest evaluation is correct.
+
+## Weight Initialisation
+
+`GPT.__init__` calls `self.apply(self._init_weights)` as its final step to initialise all submodule weights deterministically.
+
+### `_init_weights(module)`
+
+| Module type        | Weight init                    | Bias init       |
+|--------------------|-------------------------------|-----------------|
+| `nn.Linear`        | `normal_(mean=0, std=0.02)`   | `zeros_` if present |
+| `nn.Embedding`     | `normal_(mean=0, std=0.02)`   | —               |
+
+**Residual projection scaling**: Layers that feed directly into a residual stream addition are marked with `._is_residual_proj = True` and have their std scaled down by `1 / sqrt(2 * n_layer)` (GPT-2 paper convention). This prevents residual-stream variance from growing linearly with depth.
+
+The three residual projections marked are:
+
+| Class                  | Attribute         | Role                                    |
+|------------------------|-------------------|-----------------------------------------|
+| `CausalSelfAttention`  | `c_proj`          | Attention output → residual             |
+| `MLP` (gelu / relu2)   | `c_proj_mlp`      | MLP output → residual                   |
+| `MLP` (swiglu)         | `down`            | SwiGLU down-projection → residual       |
+
+### Effect on initial perplexity
+
+Without `_init_weights`, `nn.Embedding` uses PyTorch's default `std=1.0`. With `tie_embeddings=True` (lm_head shares wte), logit std ≈ √768 ≈ 27.7 at `n_embd=512`, producing initial CE ≈ 10.8 + 384 ≈ 395–500 nats/token (val_ppl ≈ 10¹⁷).
+
+After the fix: wte std ≈ 0.020, logit std ≈ 1.0, initial CE ≈ ln(50257) ≈ 10.8 nats/token.
+
+**Weight tying is preserved**: `self.apply()` modifies weights in-place; since `lm_head.weight` and `transformer.wte.weight` are the same tensor object, the alias holds after `_init_weights` runs.
 
 ## `_EvalWrapper`
 
