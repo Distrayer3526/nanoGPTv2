@@ -19,6 +19,7 @@
 - [Include QK-Norm in final model](decisions/2026-05-01-qknorm-include-in-final.md) — QK-Norm doesn't improve PPL standalone but is a stability technique worth stacking; include use_qk_norm=True in final ablation
 
 ## Recent Learnings
+- [Compiled model checkpoint has _orig_mod. prefix on state_dict keys](learnings/2026-05-19-compiled-model-checkpoint-orig-mod.md) — torch.compile(model).state_dict() returns _orig_mod.* prefixed keys; fix: save raw_model.state_dict() and strip prefix on load
 - [best_val_ppl not tracked for stage1 runs](learnings/2026-04-30-best-val-ppl-stage1.md) — stage1 best_val_ppl stayed inf; fixed in train.py + get_final_val_ppl() CSV fallback
 - [plot.py Unicode crash on Windows](learnings/2026-04-30-plot-unicode-windows.md) — em-dashes and arrows caused cp1252 UnicodeEncodeError; replaced with ASCII
 - [CUDA OOM from VRAM fragmentation between runs](learnings/2026-05-01-oom-fragmentation-qknorm.md) — stage1_qknorm OOM at step 151; fixed empty_cache, multi-tier fallback, AcceleratorError catch, pipeline skip+continue

@@ -804,7 +804,7 @@ def _run_training_loop(
             if (step + 1) % 500 == 0 and not is_final_step:
                 new_ckpt = _save_checkpoint(
                     run_dir=run_dir,
-                    model=model,
+                    model=raw_model,
                     optimizer=optimizer,
                     config=config,
                     step=step + 1,
@@ -852,7 +852,7 @@ def _run_training_loop(
         # with no gap in the CSV.
         _save_checkpoint(
             run_dir=run_dir,
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             config=config,
             step=step,
@@ -870,7 +870,7 @@ def _run_training_loop(
     # After loop ends (normally or via plateau break): save final checkpoint
     _save_checkpoint(
         run_dir=run_dir,
-        model=model,
+        model=raw_model,
         optimizer=optimizer,
         config=config,
         step=total_steps,
@@ -1054,7 +1054,10 @@ def train(
     if checkpoint_path.exists():
         print(f"Loading checkpoint from {checkpoint_path}")
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-        raw_model.load_state_dict(ckpt["model_state_dict"])
+        _sd = ckpt["model_state_dict"]
+        if any(k.startswith("_orig_mod.") for k in _sd):
+            _sd = {k[len("_orig_mod."):]: v for k, v in _sd.items()}
+        raw_model.load_state_dict(_sd)
 
         # Restore optimizer state(s)
         if use_muon:
