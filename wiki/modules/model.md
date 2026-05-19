@@ -2,7 +2,7 @@
 title: model
 type: module
 source_files: model.py
-last_updated: 2026-05-18
+last_updated: 2026-05-19
 ---
 
 # model.py
@@ -150,6 +150,83 @@ Without `_init_weights`, `nn.Embedding` uses PyTorch's default `std=1.0`. With `
 After the fix: wte std ≈ 0.020, logit std ≈ 1.0, initial CE ≈ ln(50257) ≈ 10.8 nats/token.
 
 **Weight tying is preserved**: `self.apply()` modifies weights in-place; since `lm_head.weight` and `transformer.wte.weight` are the same tensor object, the alias holds after `_init_weights` runs.
+
+## New Architecture Flags (production_v2)
+
+Four new config flags extend `GPT`, `Block`, and `CausalSelfAttention` with optional architecture features. All default to their "off" values so existing runs are unaffected.
+
+### `bias` (default `True`)
+
+When `False`, all `nn.Linear` layers in `CausalSelfAttention` and `MLP` are constructed with `bias=False`:
+
+| Class                  | Affected layers                             |
+|------------------------|---------------------------------------------|
+| `CausalSelfAttention`  | `c_attn`, `c_proj`                          |
+| `MLP` (`gelu`/`relu2`) | `c_fc`, `c_proj_mlp`                        |
+| `MLP` (`swiglu`)       | `gate`, `up`, `down`                        |
+
+`lm_head` is always bias-free regardless of this flag. `nn.LayerNorm` bias is also unaffected.
+
+### `logit_softcap` (default `0.0`)
+
+When `> 0.0`, applies a `tanh`-based soft-cap to logits in `GPT.forward` before returning:
+
+```python
+logits = torch.tanh(logits / logit_softcap) * logit_softcap
+```
+
+Bounds logit magnitudes and prevents extreme logit values. Typical value: `15.0`.
+
+### `use_value_residual` (default `False`)
+
+Implements a value-residual connection from block 0 to every subsequent block, inspired by Value Residual Learning.
+
+**Mechanism**: Block 0 exports its post-projection V tensor. Each block `k > 0` blends its own V with block 0's V:
+
+```
+v = λ1 * v0 + λ2 * v_block
+```
+
+where `λ1 = nn.Parameter(zeros(1))` and `λ2 = nn.Parameter(ones(1))` are per-block learnable scalars. Zero-init of `λ1` ensures training starts equivalent to no residual.
+
+**Signature changes**:
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, config: dict, block_idx: int = 0) -> None: ...
+    # lambdas only created when block_idx > 0
+    def forward(
+        self, x: torch.Tensor, v0_residual: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]: ...
+    # when feature enabled: returns (output, v_to_export); v_to_export is non-None only for block 0
+
+class Block(nn.Module):
+    def __init__(self, config: dict, block_idx: int = 0) -> None: ...
+    # block_idx passed through to CausalSelfAttention
+    def forward(
+        self, x: torch.Tensor, v0_residual: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]: ...
+```
+
+`GPT.forward` manages the `v0` tensor across blocks internally when this feature is active.
+
+### `use_unet_skip` (default `False`)
+
+Adds U-Net-style skip connections between symmetric encoder/decoder block pairs.
+
+**Layout** (for `n_layer=N`, must be even):
+- Blocks `0 .. N//2 - 1`: encoder blocks — output pushed onto a skip stack after each block
+- Blocks `N//2 .. N - 1`: decoder blocks — pop one skip from the stack, inject into input
+
+**Skip injection** (before the decoder block's LayerNorm/attention):
+
+```python
+x_in = x + block.skip_alpha * skip
+```
+
+`skip_alpha = nn.Parameter(zeros(1))` is added to each decoder `Block`. Zero-init means training starts equivalent to no skip connection.
+
+No "middle" block exists for even `n_layer`; the split is clean. Odd `n_layer` is not supported with this flag.
 
 ## `_EvalWrapper`
 

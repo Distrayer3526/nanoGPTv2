@@ -63,8 +63,10 @@ def get_lr(
     total_steps: int,
     max_lr: float,
     min_lr: float,
+    schedule_type: str = "cosine",
+    wsd_decay_frac: float = 0.2,
 ) -> float:
-    """Cosine LR with linear warmup.
+    """Cosine or WSD LR schedule with linear warmup.
 
     Args:
         step: Current training step (0-indexed).
@@ -72,10 +74,28 @@ def get_lr(
         total_steps: Total training steps.
         max_lr: Peak learning rate reached at the end of warmup.
         min_lr: Minimum learning rate at the end of cosine decay.
+        schedule_type: "cosine" (default) or "wsd" (warmup-stable-decay).
+        wsd_decay_frac: Fraction of total_steps used for cosine decay tail
+            in the WSD schedule (default 0.2 = last 20%).
 
     Returns:
         Learning rate for the given step.
     """
+    if schedule_type == "wsd":
+        if step < warmup_steps:
+            # Linear ramp from 0 → 1 (caller multiplies by max_lr)
+            return step / max(1, warmup_steps)
+        decay_start = int(total_steps * (1 - wsd_decay_frac))
+        if step < decay_start:
+            # Stable phase — return ratio 1.0 (caller multiplies by max_lr)
+            return 1.0
+        # Cosine decay from 1.0 → min_ratio over the decay tail
+        progress = (step - decay_start) / max(1, total_steps - decay_start)
+        cosine_ratio = 0.5 * (1.0 + math.cos(math.pi * progress))
+        min_ratio = min_lr / max_lr if max_lr > 0 else 0.0
+        return min_ratio + (1.0 - min_ratio) * cosine_ratio
+
+    # --- cosine schedule (default) ---
     if step < warmup_steps:
         # Linear ramp from 0 → max_lr
         return max_lr * (step + 1) / max(1, warmup_steps)
@@ -536,6 +556,8 @@ def _run_training_loop(
                     total_steps_sched,
                     1.0,
                     config.get("min_lr_ratio", 0.1),
+                    schedule_type=config.get("lr_schedule", "cosine"),
+                    wsd_decay_frac=config.get("wsd_decay_frac", 0.2),
                 )
                 muon_opt, adamw_opt = optimizer
                 for group in muon_opt.param_groups:
@@ -543,7 +565,15 @@ def _run_training_loop(
                 for group in adamw_opt.param_groups:
                     group["lr"] = config["adamw_lr"] * lr_ratio
             else:
-                lr = get_lr(step, actual_warmup, total_steps_sched, max_lr, min_lr)
+                lr = get_lr(
+                    step,
+                    actual_warmup,
+                    total_steps_sched,
+                    max_lr,
+                    min_lr,
+                    schedule_type=config.get("lr_schedule", "cosine"),
+                    wsd_decay_frac=config.get("wsd_decay_frac", 0.2),
+                )
                 if use_muon:
                     muon_opt, adamw_opt = optimizer
                     for group in muon_opt.param_groups:
@@ -738,7 +768,7 @@ def _run_training_loop(
 
                     run_state.plateau_counter = plateau_counter
 
-                    if plateau_counter >= 700:
+                    if plateau_counter >= config.get("plateau_patience", 700):
                         run_state.status = "early_stopped"
                         run_state.completed_at = datetime.now(timezone.utc).isoformat()
                         run_state.save()
@@ -1140,14 +1170,14 @@ def train(
     run_state.save()
 
     # ------------------------------------------------------------------
-    # --kill-at-step guard: only valid for shakespeare, stage1, local_test, production
+    # --kill-at-step guard: only valid for shakespeare, stage1, local_test, production, final
     # ------------------------------------------------------------------
     if kill_at_step is not None and run_type not in (
-        "shakespeare", "stage1", "local_test", "production"
+        "shakespeare", "stage1", "local_test", "production", "final"
     ):
         print(
             f"ERROR: --kill-at-step is only valid for 'shakespeare', 'stage1', "
-            f"'local_test', or 'production' run_type; got run_type={run_type!r}"
+            f"'local_test', 'production', or 'final' run_type; got run_type={run_type!r}"
         )
         sys.exit(1)
 

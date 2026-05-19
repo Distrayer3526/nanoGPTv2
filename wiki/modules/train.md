@@ -2,7 +2,7 @@
 title: train
 type: module
 source_files: train.py
-last_updated: 2026-05-18
+last_updated: 2026-05-19
 ---
 
 # train.py
@@ -19,7 +19,7 @@ python train.py --config <path> --model <run_name> [--kill-at-step N] [--teacher
 |-----------------|----------|----------------------------------------------------------------------------------|
 | `--config`      | Yes      | Path to config `.py` module (e.g. `configs/exploration_runs.py`)                |
 | `--model`       | Yes      | `run_name` to look up in `EXPLORATION_RUNS` or `ABLATION_RUNS`                  |
-| `--kill-at-step`| No       | Raise `KeyboardInterrupt` at this step (smoke-test only; valid for `shakespeare` and `stage1` run types) |
+| `--kill-at-step`| No       | Raise `KeyboardInterrupt` at this step (smoke-test only; valid for `shakespeare`, `stage1`, and `final` run types) |
 | `--teacher`     | No       | HuggingFace model name for knowledge distillation (requires ≥ 20 GB VRAM)       |
 
 ## Training Pipeline Flow
@@ -69,6 +69,22 @@ Cosine decay with linear warmup via `get_lr()`:
 
 **Per-optimizer LR scheduling**: when Muon is active, `muon_lr` and `adamw_lr` are scheduled independently. Both use the same cosine ratio (computed from a shared `total_steps` and `warmup_steps`), but are scaled from their respective `max_lr` values. This means the Muon and AdamW groups can have different absolute learning rates while tracking the same decay curve.
 
+**WSD schedule** (`lr_schedule="wsd"`): an alternative three-phase schedule activated by setting `lr_schedule: "wsd"` in the config. The default is `"cosine"`; all existing runs are unaffected.
+
+| Phase   | Step range                              | LR behaviour                        |
+|---------|-----------------------------------------|-------------------------------------|
+| Warmup  | `[0, warmup_steps)`                     | Linear 0 → 1.0 (same as cosine)    |
+| Stable  | `[warmup_steps, decay_start)`           | Hold at 1.0                         |
+| Decay   | `[decay_start, total_steps)`            | Cosine from 1.0 → `min_lr_ratio`   |
+
+`decay_start = total_steps * (1 - wsd_decay_frac)`. Config keys:
+
+| Key               | Default | Description                                           |
+|-------------------|---------|-------------------------------------------------------|
+| `lr_schedule`     | `"cosine"` | Set to `"wsd"` to activate the WSD schedule       |
+| `wsd_decay_frac`  | `0.2`   | Fraction of total steps devoted to the decay phase    |
+| `min_lr_ratio`    | —       | Set to `0.0` in `production_v2` for a hard decay to zero |
+
 ### 9. Training loop (per step)
 
 1. Wall-clock check: if `max_minutes` is set and elapsed time >= limit, stop cleanly.
@@ -101,6 +117,7 @@ Run every `eval_interval` steps (config key, default 250) and at the final step.
 - Counter increments by `eval_interval` on each non-improving val evaluation
 - Triggers early stop when `plateau_counter >= 700` (i.e., 3 consecutive non-improving evaluations at default interval)
 - Counter persists across resume via `RunState`
+- **`plateau_patience` config override**: if `plateau_patience` is set in the config dict, it replaces the default threshold of 700. The effective trigger condition becomes `plateau_counter >= plateau_patience`. Default remains `700` if the key is absent.
 
 ### 11. Checkpointing
 Saved every 500 steps (mid-run) and at end of training (final).

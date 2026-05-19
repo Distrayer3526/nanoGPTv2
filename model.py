@@ -193,13 +193,16 @@ class CausalSelfAttention(nn.Module):
     QK-Norm: RMSNorm applied to Q and K after reshaping to head form, before RoPE.
     """
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, block_idx: int = 0) -> None:
         """Initialize attention module from config dict.
 
         Args:
             config: RunConfig dict. Relevant keys:
                 n_embd, n_head, n_kv_head, use_qk_norm, pos_emb_type,
-                seq_len, dropout.
+                seq_len, dropout, bias, use_value_residual.
+            block_idx: Zero-based index of the transformer block this attention
+                module belongs to. Used for value residual (block 0 exports V;
+                later blocks blend with block-0 V).
         """
         super().__init__()
 
@@ -210,6 +213,12 @@ class CausalSelfAttention(nn.Module):
         self.use_qk_norm = config["use_qk_norm"]
         self.pos_emb_type = config["pos_emb_type"]
         self.dropout = config["dropout"]
+        self.block_idx = block_idx
+        self.use_value_residual = config.get("use_value_residual", False)
+
+        # bias=True is the default (backward-compatible); set False to drop biases
+        # from c_attn and c_proj (lm_head is already bias-free, LayerNorm unchanged).
+        use_bias = config.get("bias", True)
 
         # Validate head divisibility
         assert self.n_embd % self.n_head == 0, (
@@ -223,15 +232,15 @@ class CausalSelfAttention(nn.Module):
 
         if not self.gqa:
             # Standard MHA: single projection for Q, K, V
-            self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd, bias=True)
+            self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd, bias=use_bias)
         else:
             # GQA: Q gets n_head heads, K/V get n_kv_head heads each
             kv_dim = 2 * self.n_kv_head * self.head_dim
             q_dim = self.n_head * self.head_dim  # same as n_embd
-            self.c_attn = nn.Linear(self.n_embd, q_dim + kv_dim, bias=True)
+            self.c_attn = nn.Linear(self.n_embd, q_dim + kv_dim, bias=use_bias)
 
         # Output projection
-        self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=True)
+        self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=use_bias)
         self.c_proj._is_residual_proj = True  # scaled init
 
         # Optional QK-Norm (RMSNorm on Q and K, no learnable scale)
@@ -247,14 +256,33 @@ class CausalSelfAttention(nn.Module):
                 base=10_000,
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Value residual lambdas: only for blocks beyond block 0.
+        # lambda1 (init 0.0) blends block-0 V; lambda2 (init 1.0) weights own V.
+        # Zero-init of lambda1 makes start of training identical to no residual.
+        if self.use_value_residual and block_idx > 0:
+            self.v_lambda1 = nn.Parameter(torch.zeros(1))
+            self.v_lambda2 = nn.Parameter(torch.ones(1))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0_residual: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Compute causal self-attention.
 
         Args:
             x: Input tensor of shape (B, T, n_embd).
+            v0_residual: When use_value_residual=True, the pre-reshape V tensor
+                exported from block 0 (shape (B, T, n_kv_head*head_dim) or
+                (B, T, n_embd)). None for block 0 itself, or when the feature
+                is disabled.
 
         Returns:
-            Output tensor of shape (B, T, n_embd) after attention + projection.
+            When use_value_residual=False (default):
+                torch.Tensor of shape (B, T, n_embd).
+            When use_value_residual=True:
+                tuple[torch.Tensor, Optional[torch.Tensor]] — the attention
+                output and V to export (non-None only for block 0).
         """
         B, T, C = x.shape  # batch, sequence length, n_embd
 
@@ -262,6 +290,18 @@ class CausalSelfAttention(nn.Module):
             # Standard MHA: split combined QKV projection
             qkv = self.c_attn(x)  # (B, T, 3*n_embd)
             q, k, v = qkv.split(self.n_embd, dim=2)
+            # v is (B, T, n_embd) at this point (pre-reshape)
+
+            # Value residual: blend with block-0 V before head reshape
+            if self.use_value_residual:
+                if v0_residual is None:
+                    # Block 0: export V for downstream blocks
+                    v_to_export: Optional[torch.Tensor] = v
+                else:
+                    # Block 1+: blend own V with block-0 V
+                    v = self.v_lambda1 * v0_residual + self.v_lambda2 * v
+                    v_to_export = None
+
             # Reshape to (B, n_head, T, head_dim)
             q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
             k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
@@ -276,8 +316,19 @@ class CausalSelfAttention(nn.Module):
             # Reshape Q to (B, n_head, T, head_dim)
             q = q_all.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
 
-            # Split KV and reshape to (B, n_kv_head, T, head_dim)
+            # Split KV — v is (B, T, n_kv_head*head_dim) at this point (pre-reshape)
             k, v = kv_all.split(self.n_kv_head * self.head_dim, dim=2)
+
+            # Value residual: blend with block-0 V before head reshape
+            if self.use_value_residual:
+                if v0_residual is None:
+                    # Block 0: export V for downstream blocks
+                    v_to_export = v
+                else:
+                    # Block 1+: blend own V with block-0 V
+                    v = self.v_lambda1 * v0_residual + self.v_lambda2 * v
+                    v_to_export = None
+
             k = k.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
             v = v.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
 
@@ -321,7 +372,11 @@ class CausalSelfAttention(nn.Module):
         y = y.transpose(1, 2).contiguous().view(B, T, C)
 
         # Output projection
-        return self.c_proj(y)
+        out = self.c_proj(y)
+
+        if self.use_value_residual:
+            return out, v_to_export
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +405,7 @@ class MLP(nn.Module):
         """Initialize MLP.
 
         Args:
-            config: RunConfig dict. Relevant keys: n_embd, mlp_type, dropout.
+            config: RunConfig dict. Relevant keys: n_embd, mlp_type, dropout, bias.
         """
         super().__init__()
 
@@ -358,11 +413,15 @@ class MLP(nn.Module):
         n_embd = config["n_embd"]
         self.dropout = nn.Dropout(config["dropout"])
 
+        # bias=True is the default (backward-compatible); set False to drop biases
+        # from all MLP linear layers (lm_head is already bias-free, LayerNorm unchanged).
+        use_bias = config.get("bias", True)
+
         if self.mlp_type in ("gelu", "relu2"):
             # Standard 4× expansion
             hidden_dim = 4 * n_embd
-            self.c_fc = nn.Linear(n_embd, hidden_dim, bias=True)
-            self.c_proj_mlp = nn.Linear(hidden_dim, n_embd, bias=True)
+            self.c_fc = nn.Linear(n_embd, hidden_dim, bias=use_bias)
+            self.c_proj_mlp = nn.Linear(hidden_dim, n_embd, bias=use_bias)
             self.c_proj_mlp._is_residual_proj = True  # scaled init
 
         elif self.mlp_type == "swiglu":
@@ -370,9 +429,9 @@ class MLP(nn.Module):
             raw = self._SWIGLU_FACTOR * n_embd
             hidden_dim = int(math.ceil(raw / 8) * 8)
             # Two parallel input projections (gate path and value path)
-            self.gate = nn.Linear(n_embd, hidden_dim, bias=True)
-            self.up = nn.Linear(n_embd, hidden_dim, bias=True)
-            self.down = nn.Linear(hidden_dim, n_embd, bias=True)
+            self.gate = nn.Linear(n_embd, hidden_dim, bias=use_bias)
+            self.up = nn.Linear(n_embd, hidden_dim, bias=use_bias)
+            self.down = nn.Linear(hidden_dim, n_embd, bias=use_bias)
             self.down._is_residual_proj = True  # scaled init
 
         else:
@@ -415,33 +474,66 @@ class Block(nn.Module):
     enables training without warmup in some configurations.
     """
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, block_idx: int = 0) -> None:
         """Initialize transformer block.
 
         Args:
-            config: RunConfig dict passed through to sub-modules.
+            config: RunConfig dict passed through to sub-modules. Relevant keys
+                include use_value_residual and use_unet_skip in addition to the
+                standard architecture keys.
+            block_idx: Zero-based index of this block within the model. Used to
+                determine U-Net encoder/decoder role and to pass to attention for
+                value residual.
         """
         super().__init__()
         n_embd = config["n_embd"]
         self.ln_1 = nn.LayerNorm(n_embd)
-        self.attn = CausalSelfAttention(config)
+        self.attn = CausalSelfAttention(config, block_idx=block_idx)
         self.ln_2 = nn.LayerNorm(n_embd)
         self.mlp = MLP(config)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # U-Net skip connection: decoder blocks (index >= n_layer // 2) get a
+        # learnable scalar alpha. Zero-init ensures training starts without skip
+        # contribution — identical to a standard transformer at initialization.
+        n_layer = config["n_layer"]
+        use_unet_skip = config.get("use_unet_skip", False)
+        is_decoder = use_unet_skip and (block_idx >= n_layer // 2)
+        if is_decoder:
+            self.skip_alpha = nn.Parameter(torch.zeros(1))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0_residual: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Apply pre-norm attention and MLP with residual connections.
 
         Args:
             x: Tensor of shape (B, T, n_embd).
+            v0_residual: Value tensor exported from block 0 when
+                use_value_residual=True; None otherwise.
 
         Returns:
-            Tensor of shape (B, T, n_embd).
+            When use_value_residual=False (default):
+                torch.Tensor of shape (B, T, n_embd).
+            When use_value_residual=True:
+                tuple[torch.Tensor, Optional[torch.Tensor]] — block output and
+                V to propagate (non-None only from block 0).
         """
-        # Pre-norm attention residual
-        x = x + self.attn(self.ln_1(x))
-        # Pre-norm MLP residual
-        x = x + self.mlp(self.ln_2(x))
-        return x
+        if self.attn.use_value_residual:
+            # Value residual path: attention returns (output, v_to_export)
+            attn_out, v_exported = self.attn(self.ln_1(x), v0_residual=v0_residual)
+            x = x + attn_out
+            # Pre-norm MLP residual
+            x = x + self.mlp(self.ln_2(x))
+            return x, v_exported
+        else:
+            # Standard path (default): single tensor in/out
+            # Pre-norm attention residual
+            x = x + self.attn(self.ln_1(x))
+            # Pre-norm MLP residual
+            x = x + self.mlp(self.ln_2(x))
+            return x
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +661,7 @@ class GPT(nn.Module):
         transformer_modules: dict[str, nn.Module] = {
             "wte": nn.Embedding(padded_vocab_size, n_embd),
             "drop": nn.Dropout(dropout),
-            "h": nn.ModuleList([Block(config) for _ in range(n_layer)]),
+            "h": nn.ModuleList([Block(config, block_idx=i) for i in range(n_layer)]),
             "ln_f": nn.LayerNorm(n_embd),
         }
 
@@ -642,19 +734,58 @@ class GPT(nn.Module):
 
         x = self.transformer.drop(x)
 
+        # Feature flags for new architectural options
+        use_value_residual = self.config.get("use_value_residual", False)
+        use_unet_skip = self.config.get("use_unet_skip", False)
+        n_layer = self.config["n_layer"]
+
+        # U-Net: accumulate encoder block outputs to pop for decoder blocks
+        encoder_skips: list[torch.Tensor] = []
+        # Value residual: carry block-0 V forward through all blocks
+        v0: Optional[torch.Tensor] = None
+
         # Pass through transformer blocks.
         # When gradient_checkpointing is enabled (training only), recompute activations
         # during backward to avoid storing them — required for n_layer=16 (GQA run) on 6 GB VRAM.
-        for block in self.transformer.h:
-            if self.gradient_checkpointing and self.training:
-                x = checkpoint(block, x, use_reentrant=False)
+        for i, block in enumerate(self.transformer.h):
+            # U-Net: inject skip connection for decoder blocks (index >= n_layer // 2)
+            if use_unet_skip and i >= n_layer // 2:
+                skip = encoder_skips.pop()
+                x_in = x + block.skip_alpha * skip
             else:
-                x = block(x)
+                x_in = x
+
+            if use_value_residual:
+                # Value residual path: block returns (output, v_to_export)
+                v0_residual_arg: Optional[torch.Tensor] = v0
+                if self.gradient_checkpointing and self.training:
+                    result = checkpoint(block, x_in, v0_residual_arg, use_reentrant=False)
+                else:
+                    result = block(x_in, v0_residual=v0_residual_arg)
+                x, v_exported = result
+                if v_exported is not None:
+                    v0 = v_exported
+            else:
+                # Standard path (default): no tuple, no new allocations
+                if self.gradient_checkpointing and self.training:
+                    x = checkpoint(block, x_in, use_reentrant=False)
+                else:
+                    x = block(x_in)
+
+            # U-Net: push encoder block output onto the skip stack
+            if use_unet_skip and i < n_layer // 2:
+                encoder_skips.append(x)
 
         x = self.transformer.ln_f(x)
 
         # Project to vocabulary size
         logits = self.lm_head(x)  # (B, T, padded_vocab_size)
+
+        # Optional logit soft-cap (e.g. Gemma-style): tanh(logits/cap)*cap
+        # Keeps logit magnitudes bounded, which can stabilise training.
+        cap = self.config.get("logit_softcap", 0.0)
+        if cap > 0.0:
+            logits = torch.tanh(logits / cap) * cap
 
         return logits, None
 
