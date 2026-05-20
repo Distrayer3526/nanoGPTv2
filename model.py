@@ -497,7 +497,7 @@ class Block(nn.Module):
         # contribution — identical to a standard transformer at initialization.
         n_layer = config["n_layer"]
         use_unet_skip = config.get("use_unet_skip", False)
-        is_decoder = use_unet_skip and (block_idx >= n_layer // 2)
+        is_decoder = use_unet_skip and (block_idx >= (n_layer + 1) // 2)
         if is_decoder:
             self.skip_alpha = nn.Parameter(torch.zeros(1))
 
@@ -748,8 +748,8 @@ class GPT(nn.Module):
         # When gradient_checkpointing is enabled (training only), recompute activations
         # during backward to avoid storing them — required for n_layer=16 (GQA run) on 6 GB VRAM.
         for i, block in enumerate(self.transformer.h):
-            # U-Net: inject skip connection for decoder blocks (index >= n_layer // 2)
-            if use_unet_skip and i >= n_layer // 2:
+            # U-Net: inject skip connection for decoder blocks (index >= (n_layer + 1) // 2)
+            if use_unet_skip and i >= (n_layer + 1) // 2:
                 skip = encoder_skips.pop()
                 x_in = x + block.skip_alpha * skip
             else:
