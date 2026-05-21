@@ -11,12 +11,15 @@
 - [run_ablations](modules/run_ablations.md) — System-2 ablation pipeline orchestrator: 4 sequential runs, per-run plots, PPL comparison chart
 - [run_exploration](modules/run_exploration.md) — System-1 exploration pipeline orchestrator (Tasks 20-21)
 - [prepare_submission](modules/prepare_submission.md) — select best ablation run, copy artifacts to submission/
+- [configs](modules/configs.md) — production_v2 (8x768, 95.3M, killed at ~40 PPL) and production_v3 (23x512, 98.2M, running, ~38.5 PPL)
 
 ## Concepts
 (empty)
 
 ## Recent Decisions
 - [Include QK-Norm in final model](decisions/2026-05-01-qknorm-include-in-final.md) — QK-Norm doesn't improve PPL standalone but is a stability technique worth stacking; include use_qk_norm=True in final ablation
+- [Production v2->v3 pivot](decisions/2026-05-20-production-v2-to-v3-pivot.md) — depth increase from 8->23 layers; v3 broke 40 PPL floor but plateauing at 38.5
+- [38 PPL plateau is training dynamics](decisions/2026-05-20-training-dynamics-bottleneck.md) — batch size 65K vs speedrun 262K+ is primary gap; plan: grad_accum=64 ablation
 
 ## Recent Learnings
 - [U-Net skip stack imbalance for odd n_layer](learnings/2026-05-20-unet-skip-odd-nlayer.md) — push uses floor(n/2), pop must use ceil(n/2); middle block is standalone for odd n_layer

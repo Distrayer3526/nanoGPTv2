@@ -2,7 +2,7 @@
 title: model
 type: module
 source_files: model.py
-last_updated: 2026-05-19
+last_updated: 2026-05-20
 ---
 
 # model.py
@@ -214,9 +214,17 @@ class Block(nn.Module):
 
 Adds U-Net-style skip connections between symmetric encoder/decoder block pairs.
 
-**Layout** (for `n_layer=N`, must be even):
-- Blocks `0 .. N//2 - 1`: encoder blocks — output pushed onto a skip stack after each block
-- Blocks `N//2 .. N - 1`: decoder blocks — pop one skip from the stack, inject into input
+**Layout** (for `n_layer=N`):
+- Blocks `0 .. N//2 - 1`: encoder blocks — output pushed onto a skip stack after each block (uses `floor(N/2)` encoder blocks)
+- Blocks `N//2 .. N - 1`: decoder blocks — pop one skip from the stack, inject into input (uses `ceil(N/2)` decoder blocks)
+
+For **even** `n_layer`, encoder and decoder counts are equal (`N//2` each). No middle block.
+
+For **odd** `n_layer`, block `N//2` (the middle block) is a standalone block with no skip partner — it runs as a plain `Block` with no skip injection. Encoder pushes `floor(N/2)` values; decoder pops `floor(N/2)` values (one per decoder block excluding the middle).
+
+**Implementation detail — ceiling-division fix**: In `Block.__init__`, the `is_decoder` flag is set when `block_idx >= (n_layer + 1) // 2` (ceiling division). In `GPT.forward`, the pop condition also uses `(n_layer + 1) // 2` as the threshold. This ensures the middle block for odd `n_layer` is treated as a standalone (not a decoder), preventing a stack underflow. Using `n_layer // 2` (floor) would incorrectly classify the middle block as a decoder and attempt a pop from an empty stack.
+
+**Odd n_layer fix (2026-05-20):** The pop condition uses `(n_layer + 1) // 2` (ceiling division), not `n_layer // 2` (floor). For odd n_layer, this makes the middle block (index `n_layer // 2`) a standalone block with no skip partner — balancing 11 pushes and 11 pops for n_layer=23. Even n_layer is unaffected since ceil equals floor for even numbers.
 
 **Skip injection** (before the decoder block's LayerNorm/attention):
 
@@ -225,8 +233,6 @@ x_in = x + block.skip_alpha * skip
 ```
 
 `skip_alpha = nn.Parameter(zeros(1))` is added to each decoder `Block`. Zero-init means training starts equivalent to no skip connection.
-
-No "middle" block exists for even `n_layer`; the split is clean. Odd `n_layer` is not supported with this flag.
 
 ## `_EvalWrapper`
 
